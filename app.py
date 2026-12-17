@@ -1,6 +1,5 @@
 import os
 import re
-import time
 from pathlib import Path
 
 import streamlit as st
@@ -12,18 +11,16 @@ from google.genai.errors import APIError
 # =========================
 # الإعدادات الأساسية للتطبيق
 # =========================
-# يمكن تغيير النموذج من ملف .env عبر MODEL_NAME دون تعديل الكود
-load_dotenv(Path(__file__).resolve().parent / ".env")
-MODEL_NAME = os.getenv("MODEL_NAME", "gemini-3.5-flash-lite")
+# اسم النموذج المستخدم (يمكن تغييره بسهولة من هنا)
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 PROMPT_FILE = BASE_DIR / "prompt.txt"
 
 ALL_COURSE_OPTION = "كل المقرر (تحديد تلقائي)"
-MAX_HISTORY = 12  # عدد الرسائل الأخيرة المرسلة للنموذج (أقل = أسرع وأرخص)
-MAX_RETRIES = 2  # إعادة المحاولة عند ضغط الخدمة (429/503) قبل بدء الرد
 
+# أوضاع العمل: الأيقونة + الرسالة التلقائية عند الضغط على كل زر
 WORK_MODES = {
     "شرح": {
         "icon": "📖",
@@ -43,257 +40,273 @@ WORK_MODES = {
     },
 }
 
-RTL_CSS = """
-<style>
-    @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap');
-
-    html, body, [class*="css"], .stApp, .stMarkdown, .stTextInput,
-    .stSelectbox, .stRadio, .stButton {
-        font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif !important;
-    }
-    .stApp,
-    section[data-testid="stSidebar"],
-    div[data-testid="stChatMessage"],
-    div[data-testid="stChatInput"] {
-        direction: rtl;
-        text-align: right;
-    }
-    div[data-testid="stChatMessage"] p,
-    div[data-testid="stChatMessage"] li,
-    div[data-testid="stChatMessage"] h1,
-    div[data-testid="stChatMessage"] h2,
-    div[data-testid="stChatMessage"] h3 {
-        direction: rtl;
-        text-align: right;
-        line-height: 1.85;
-    }
-    .katex, .katex-display, code, pre {
-        direction: ltr !important;
-        unicode-bidi: isolate !important;
-    }
-    .katex-display {
-        text-align: center !important;
-        overflow-x: auto;
-        padding: 0.4rem 0;
-    }
-    div[data-testid="stChatInput"] textarea {
-        direction: rtl;
-        text-align: right;
-    }
-</style>
-"""
+# تحميل متغيرات البيئة من ملف .env
+load_dotenv(BASE_DIR / ".env")
 
 
-# =========================
-# تحميل البيانات (مع كاش)
-# =========================
 def natural_sort_key(path: Path) -> list:
-    """ترتيب رقمي طبيعي (section_2 قبل section_10)."""
-    return [
-        int(part) if part.isdigit() else part
-        for part in re.split(r"(\d+)", path.name.lower())
-    ]
+    """ترتيب الملفات ترتيباً رقمياً طبيعياً (مثل section_2 قبل section_10)."""
+    parts = re.split(r"(\d+)", path.name.lower())
+    return [int(part) if part.isdigit() else part for part in parts]
 
 
 def extract_section_title(content: str, fallback_name: str) -> str:
-    """أول عنوان Markdown، أو أول سطر غير فارغ، أو اسم الملف."""
-    first_text_line = ""
+    """استخراج عنوان السكشن من أول سطر عنوان يبدأ بعلامة (#)."""
     for line in content.splitlines():
         stripped = line.strip()
-        if not stripped:
-            continue
         if stripped.startswith("#"):
             title = stripped.lstrip("#").strip()
             if title:
                 return title
-        elif not first_text_line:
-            first_text_line = stripped[:80]
-    return first_text_line or fallback_name
+
+    # في حال عدم وجود عنوان Markdown، نأخذ أول سطر غير فارغ
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:80]
+
+    return fallback_name
 
 
-def data_signature(data_dir: Path) -> tuple:
-    """بصمة الملفات (الاسم + وقت التعديل) لتحديث الكاش تلقائيًا عند تعديل أي سكشن."""
-    if not data_dir.is_dir():
-        return ()
-    return tuple(
-        (p.name, p.stat().st_mtime_ns) for p in sorted(data_dir.glob("*.md"))
-    )
-
-
-@st.cache_data(show_spinner=False)
-def load_course(data_dir_str: str, signature: tuple) -> tuple[list[dict], str]:
-    """يقرأ السكشنز مرة واحدة ويجهّز نص "كل المقرر" جاهزًا (لا يُعاد بناؤه مع كل رسالة)."""
+@st.cache_data
+def load_sections(data_dir_str: str) -> list[dict]:
+    """قراءة جميع ملفات السكشنز من مجلد data وتخزينها مؤقتاً."""
     data_path = Path(data_dir_str)
-    if not data_path.is_dir():
-        return [], ""
+    if not data_path.exists() or not data_path.is_dir():
+        return []
 
+    md_files = sorted(data_path.glob("*.md"), key=natural_sort_key)
     sections = []
-    for index, file_path in enumerate(
-        sorted(data_path.glob("*.md"), key=natural_sort_key), start=1
-    ):
+
+    for index, file_path in enumerate(md_files, start=1):
         content = file_path.read_text(encoding="utf-8").strip()
         title = extract_section_title(content, file_path.stem)
-        label = (
-            title
-            if title.startswith(("سكشن", "السكشن"))
-            else f"سكشن {index}: {title}"
-        )
+
+        # تنسيق اسم العرض في القائمة الجانبية دون تكرار كلمة سكشن
+        if title.startswith(("سكشن", "السكشن")):
+            display_label = title
+        else:
+            display_label = f"سكشن {index}: {title}"
+
         sections.append(
             {
                 "number": index,
                 "filename": file_path.name,
                 "title": title,
-                "label": label,
+                "label": display_label,
                 "content": content,
             }
         )
 
-    all_text = "\n\n---\n\n".join(
-        f"=== سكشن {s['number']} ({s['title']}) ===\n{s['content']}"
-        for s in sections
+    return sections
+
+
+@st.cache_data
+def load_system_prompt(prompt_path_str: str) -> str:
+    """قراءة تعليمات النظام من ملف prompt.txt وتخزينها مؤقتاً."""
+    prompt_path = Path(prompt_path_str)
+    if not prompt_path.exists():
+        return ""
+    return prompt_path.read_text(encoding="utf-8").strip()
+
+
+def inject_rtl_css() -> None:
+    """حقن CSS لدعم اللغة العربية (RTL) دون كسر القائمة الجانبية على الموبايل."""
+    st.markdown(
+        """
+        <style>
+            @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap');
+
+            html, body, [class*="css"], .stApp, .stMarkdown, .stTextInput, .stSelectbox, .stRadio, .stButton {
+                font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif !important;
+            }
+
+            /* تطبيق RTL على المحتوى الداخلي فقط حتى تعمل القائمة الجانبية بسلاسة على الموبايل */
+            div[data-testid="stMainBlockContainer"],
+            section[data-testid="stMain"] .block-container,
+            div[data-testid="stSidebarUserContent"],
+            section[data-testid="stSidebar"] [data-testid="stVerticalBlock"],
+            div[data-testid="stChatMessage"],
+            div[data-testid="stChatInput"],
+            div[data-baseweb="popover"] {
+                direction: rtl;
+                text-align: right;
+            }
+
+            /* تنسيق القوائم والنصوص داخل المحتوى ورسائل الدردشة */
+            div[data-testid="stMainBlockContainer"] p,
+            div[data-testid="stMainBlockContainer"] li,
+            div[data-testid="stMainBlockContainer"] h1,
+            div[data-testid="stMainBlockContainer"] h2,
+            div[data-testid="stMainBlockContainer"] h3,
+            div[data-testid="stChatMessage"] p,
+            div[data-testid="stChatMessage"] li,
+            div[data-testid="stChatMessage"] h1,
+            div[data-testid="stChatMessage"] h2,
+            div[data-testid="stChatMessage"] h3 {
+                direction: rtl;
+                text-align: right;
+                line-height: 1.85;
+            }
+
+            /* إبقاء المعادلات الرياضية والأكواد من اليسار لليمين حتى لا تتشوه */
+            .katex,
+            .katex-display,
+            code,
+            pre {
+                direction: ltr !important;
+                unicode-bidi: isolate !important;
+            }
+
+            .katex-display {
+                text-align: center !important;
+                overflow-x: auto;
+                padding: 0.4rem 0;
+            }
+
+            /* تحسين مظهر مربع إدخال الرسالة */
+            div[data-testid="stChatInput"] textarea {
+                direction: rtl;
+                text-align: right;
+            }
+
+            /* ضبط حجم العنوان ليناسب شاشة الموبايل */
+            @media (max-width: 768px) {
+                div[data-testid="stMainBlockContainer"] h1 {
+                    font-size: 1.65rem !important;
+                }
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
-    return sections, all_text
-
-
-@st.cache_data(show_spinner=False)
-def load_system_prompt(prompt_path_str: str, mtime: float) -> str:
-    path = Path(prompt_path_str)
-    return path.read_text(encoding="utf-8").strip() if path.exists() else ""
-
-
-@st.cache_resource(show_spinner=False)
-def get_client(api_key: str) -> genai.Client:
-    """عميل واحد يُعاد استخدامه (بدل إنشائه مع كل رسالة)."""
-    return genai.Client(api_key=api_key)
 
 
 def get_api_key() -> str:
-    """المفتاح من .env أو من st.secrets (للنشر على Streamlit Cloud)."""
+    """قراءة مفتاح API من متغيرات البيئة أو Streamlit Secrets."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         try:
             api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
         except Exception:
             api_key = ""
+
     if not api_key or "ضع_مفتاح" in api_key or "YOUR_API_KEY" in api_key.upper():
         return ""
     return api_key
 
 
-# =========================
-# منطق النموذج
-# =========================
 def build_system_instruction(
     base_prompt: str,
     sections: list[dict],
-    all_text: str,
     selected_scope: str,
     selected_mode: str,
 ) -> str:
-    """
-    الجزء الثابت (التعليمات + المرجع) أولًا، وإعدادات الجلسة المتغيرة في آخر النص.
-    هذا الترتيب يسمح لـ Gemini بإعادة استخدام الـ implicit cache عند تغيير الوضع،
-    فتقل مدة الاستجابة والتكلفة.
-    """
+    """تجميع تعليمات النظام مع المرجع المختار ووضع العمل."""
     if selected_scope == ALL_COURSE_OPTION:
-        reference_text = all_text
+        reference_parts = [
+            f"=== سكشن {sec['number']} ({sec['title']}) ===\n{sec['content']}"
+            for sec in sections
+        ]
+        reference_text = "\n\n---\n\n".join(reference_parts)
         scope_note = (
             "نطاق المرجع الحالي: كل المقرر (تحديد تلقائي).\n"
             "مطلوب منك تحديد السكشن الأنسب لسؤال الطالب وذكر رقمه وعنوانه بوضوح في بداية الإجابة."
         )
     else:
-        chosen = next((s for s in sections if s["label"] == selected_scope), None)
+        chosen = next((sec for sec in sections if sec["label"] == selected_scope), None)
         reference_text = chosen["content"] if chosen else ""
         scope_note = f"نطاق المرجع الحالي: {selected_scope} فقط."
 
     return (
         f"{base_prompt}\n\n"
-        f"المرجع النصي المُعتمد:\n{reference_text}\n\n"
         f"==============================\n"
         f"إعدادات الجلسة الحالية:\n"
         f"- {scope_note}\n"
         f"- وضع العمل المختار: {selected_mode}\n"
-        f"=============================="
+        f"==============================\n\n"
+        f"المرجع النصي المُعتمد:\n"
+        f"{reference_text}"
     )
 
 
 def build_gemini_contents(messages: list[dict]) -> list[types.Content]:
-    """آخر MAX_HISTORY رسالة فقط، مع ضمان أن أول رسالة من المستخدم."""
-    recent = messages[-MAX_HISTORY:]
-    while recent and recent[0]["role"] != "user":
-        recent = recent[1:]
-    return [
-        types.Content(
-            role="user" if m["role"] == "user" else "model",
-            parts=[types.Part.from_text(text=m["content"])],
+    """تحويل سجل المحادثة إلى الصيغة المطلوبة لمكتبة google-genai."""
+    contents = []
+    for msg in messages:
+        role = "user" if msg["role"] == "user" else "model"
+        contents.append(
+            types.Content(
+                role=role,
+                parts=[types.Part.from_text(text=msg["content"])],
+            )
         )
-        for m in recent
-    ]
-
-
-def stream_gemini_response(api_key: str, system_instruction: str, messages: list[dict]):
-    """Streaming مع إعادة محاولة قصيرة عند 429/503 إذا لم يبدأ الرد بعد."""
-    client = get_client(api_key)
-    contents = build_gemini_contents(messages)
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        temperature=0.3,
-    )
-
-    for attempt in range(MAX_RETRIES + 1):
-        started = False
-        try:
-            for chunk in client.models.generate_content_stream(
-                model=MODEL_NAME, contents=contents, config=config
-            ):
-                if chunk.text:
-                    started = True
-                    yield chunk.text
-            return
-        except APIError as exc:
-            retryable = getattr(exc, "code", None) in (429, 503)
-            if started or not retryable or attempt == MAX_RETRIES:
-                raise
-            time.sleep(2**attempt)
+    return contents
 
 
 def format_api_error(error: Exception) -> str:
-    """رسائل خطأ عربية واضحة، اعتمادًا على كود الخطأ أولًا ثم النص."""
-    code = getattr(error, "code", None)
-    text = str(error).lower()
+    """تحويل أخطاء الاتصال وGemini API إلى رسائل عربية واضحة."""
+    err_text = str(error).lower()
 
-    if code == 429 or "quota" in text or "resource_exhausted" in text:
+    if "429" in err_text or "quota" in err_text or "resource_exhausted" in err_text:
         return (
             "تم تجاوز الحد المسموح للاستخدام حاليًا (Quota Exceeded). "
-            "انتظر دقيقة ثم أعد المحاولة، أو راجع حدود حسابك في Google AI Studio."
+            "انتظر دقيقة واحدة ثم أعد المحاولة، أو راجع حدود حسابك في Google AI Studio."
         )
-    if code == 404 or "not_found" in text:
+
+    if "404" in err_text or "not_found" in err_text or "not found" in err_text:
         return (
-            f"النموذج المحدد (`{MODEL_NAME}`) غير متاح (Model Not Found). "
-            "حدّث `MODEL_NAME` في ملف `.env` بالاسم الصحيح من Google AI Studio."
+            f"النموذج المحدد (`{MODEL_NAME}`) غير متاح حاليًا (Model Not Found). "
+            "راجع الاسم الصحيح للنموذج من Google AI Studio ثم حدّث المتغير `MODEL_NAME` في أعلى ملف `app.py`."
         )
-    if code in (401, 403) or "api key" in text or "api_key" in text:
+
+    if "401" in err_text or "403" in err_text or "api_key" in err_text or "invalid" in err_text:
         return (
             "مفتاح `GEMINI_API_KEY` غير صحيح أو غير مفعّل. "
-            "تأكد من نسخه بالكامل داخل `.env` دون مسافات أو علامات تنصيص."
+            "تأكد من نسخ المفتاح بالكامل داخل إعدادات Secrets دون مسافات."
         )
-    if code == 503:
-        return "الخدمة مزدحمة حاليًا. أعد المحاولة بعد لحظات."
-    if any(w in text for w in ("connection", "timeout", "network", "dns", "urlopen")):
-        return "تعذر الاتصال بخدمة Gemini. تأكد من الإنترنت وأعد المحاولة."
+
+    if any(word in err_text for word in ["connection", "timeout", "network", "dns", "urlopen"]):
+        return (
+            "تعذر الاتصال بخدمة Gemini. "
+            "تأكد من اتصالك بالإنترنت وأعد المحاولة."
+        )
+
     return f"حدث خطأ غير متوقع أثناء الاتصال بالنموذج:\n\n`{error}`"
 
 
-# =========================
-# الواجهة
-# =========================
+def stream_gemini_response(
+    api_key: str,
+    system_instruction: str,
+    messages: list[dict],
+):
+    """إرسال السجل كاملًا إلى Gemini وإرجاع الرد تدريجيًا (Streaming)."""
+    client = genai.Client(api_key=api_key)
+    contents = build_gemini_contents(messages)
+
+    response_stream = client.models.generate_content_stream(
+        model=MODEL_NAME,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.3,
+        ),
+    )
+
+    for chunk in response_stream:
+        if chunk.text:
+            yield chunk.text
+
+
 def render_sidebar(sections: list[dict]) -> tuple[str, str]:
+    """رسم الشريط الجانبي بأزرار تفاعلية تبدأ التشغيل فور الضغط عليها."""
     with st.sidebar:
         st.header("إعدادات المذاكرة")
 
+        section_options = [ALL_COURSE_OPTION] + [sec["label"] for sec in sections]
         selected_scope = st.selectbox(
             "اختر نطاق المذاكرة:",
-            options=[ALL_COURSE_OPTION] + [s["label"] for s in sections],
+            options=section_options,
             index=0,
         )
 
@@ -324,21 +337,28 @@ def render_sidebar(sections: list[dict]) -> tuple[str, str]:
 
 
 def main() -> None:
-    st.set_page_config(page_title="مساعد مادة الإحصاء", page_icon="📊", layout="wide")
-    st.markdown(RTL_CSS, unsafe_allow_html=True)
+    """نقطة الدخول الرئيسية لتشغيل التطبيق."""
+    st.set_page_config(
+        page_title="مساعد مادة الإحصاء",
+        page_icon="📊",
+        layout="wide",
+    )
+    inject_rtl_css()
+
     st.title("📊 المساعد الذكي لمادة الإحصاء")
 
+    # التحقق من وجود مفتاح API
     api_key = get_api_key()
     if not api_key:
         st.error(
             "مفتاح `GEMINI_API_KEY` غير موجود أو ما زال بالقيمة الافتراضية.\n\n"
-            "افتح ملف `.env` وضع مفتاحك بالشكل التالي:\n"
+            "افتح ملف `.env` أو إعدادات Secrets وضع مفتاحك بالشكل التالي:\n"
             "`GEMINI_API_KEY=AIza...` ثم أعد تشغيل التطبيق."
         )
         st.stop()
 
-    prompt_mtime = PROMPT_FILE.stat().st_mtime if PROMPT_FILE.exists() else 0.0
-    base_prompt = load_system_prompt(str(PROMPT_FILE), prompt_mtime)
+    # التحقق من وجود ملف تعليمات النظام
+    base_prompt = load_system_prompt(str(PROMPT_FILE))
     if not base_prompt:
         st.error(
             "ملف `prompt.txt` غير موجود أو فارغ. "
@@ -346,51 +366,67 @@ def main() -> None:
         )
         st.stop()
 
-    sections, all_text = load_course(str(DATA_DIR), data_signature(DATA_DIR))
+    # قراءة ملفات السكشنز والتحقق من وجودها
+    sections = load_sections(str(DATA_DIR))
     if not sections:
         st.error(
             "لم يتم العثور على ملفات السكشنز (`.md`) داخل مجلد `data/`.\n\n"
-            "ضع ملفات المقرر داخل مجلد `data` ثم أعد تحميل الصفحة."
+            "ضع ملفات المقرر (`section_01.md` إلى `section_12.md`) داخل مجلد `data` ثم أعد تحميل الصفحة."
         )
         st.stop()
 
-    st.session_state.setdefault("messages", [])
-    st.session_state.setdefault("selected_mode", "شرح")
-    st.session_state.setdefault("pending_prompt", None)
+    # تهيئة متغيرات الجلسة قبل رسم الشريط الجانبي
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    if "selected_mode" not in st.session_state:
+        st.session_state.selected_mode = "شرح"
+    if "pending_prompt" not in st.session_state:
+        st.session_state.pending_prompt = None
 
+    # رسم الشريط الجانبي
     selected_scope, selected_mode = render_sidebar(sections)
     st.caption(f"**النطاق الحالي:** {selected_scope}  |  **الوضع:** {selected_mode}")
 
+    # عرض سجل المحادثة السابق
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
+    # استقبال رسالة يدوية أو رسالة تلقائية من أزرار الأوضاع
     user_input = st.chat_input("اكتب سؤالك أو المسألة في الإحصاء هنا...")
     auto_prompt = st.session_state.pop("pending_prompt", None)
     active_prompt = auto_prompt or user_input
+
     if not active_prompt:
         return
 
+    # عرض وحفظ الرسالة
     st.session_state.messages.append({"role": "user", "content": active_prompt})
     with st.chat_message("user"):
         st.markdown(active_prompt)
 
+    # تجهيز التعليمات والمرجع ثم عرض رد البوت تدريجيًا
     system_instruction = build_system_instruction(
-        base_prompt, sections, all_text, selected_scope, selected_mode
+        base_prompt=base_prompt,
+        sections=sections,
+        selected_scope=selected_scope,
+        selected_mode=selected_mode,
     )
 
     with st.chat_message("assistant"):
         try:
             full_response = st.write_stream(
                 stream_gemini_response(
-                    api_key, system_instruction, st.session_state.messages
+                    api_key=api_key,
+                    system_instruction=system_instruction,
+                    messages=st.session_state.messages,
                 )
             )
             st.session_state.messages.append(
                 {"role": "assistant", "content": str(full_response)}
             )
-        except Exception as exc:
-            # نحذف آخر رسالة مستخدم حتى لا يختل ترتيب الأدوار في المحاولة التالية
+        except (APIError, Exception) as exc:
+            # إزالة آخر رسالة مستخدم عند الفشل حتى لا يتعطل ترتيب الأدوار في المحاولة التالية
             st.session_state.messages.pop()
             st.error(format_api_error(exc))
 
